@@ -17,6 +17,7 @@ const (
 	clientHelloVer   = byte(1)
 	clientHelloLen   = 4 + 1 + 1 + 2 + 16 + 16
 	clientHelloVer2  = byte(2)
+	clientHelloVer3  = byte(3)
 	clientHelloLen2  = 4 + 1 + 1 + 2 + 16 + 9 + 16
 
 	serverHelloMagic = "CFS1"
@@ -27,16 +28,13 @@ const (
 type HelloOptions struct {
 	Negotiate bool
 	Params    ObfsParams
+	Secure    bool
+	HalfClose bool
 }
 
 type HelloInfo struct {
 	Negotiate bool
 	Params    ObfsParams
-}
-
-func writeClientHello(conn net.Conn, secret []byte) error {
-	_, err := writeClientHelloWithOptions(conn, secret, HelloOptions{Negotiate: false})
-	return err
 }
 
 func writeClientHelloWithOptions(conn net.Conn, secret []byte, opts HelloOptions) (ObfsParams, error) {

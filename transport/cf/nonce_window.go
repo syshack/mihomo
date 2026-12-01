@@ -63,3 +63,9 @@ func (w *NonceWindow) Remove(connID uint32) {
 	delete(w.states, connID)
 	w.mu.Unlock()
 }
+
+func (w *NonceWindow) reset() {
+	w.mu.Lock()
+	w.states = make(map[uint32]*nonceState)
+	w.mu.Unlock()
+}

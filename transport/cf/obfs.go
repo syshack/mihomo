@@ -5,9 +5,103 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/bits"
+	"sync"
 )
 
 const maxPad = 8
+
+var swarLeftMask = [8]uint64{
+	0xFFFFFFFFFFFFFFFF,
+	0xFEFEFEFEFEFEFEFE,
+	0xFCFCFCFCFCFCFCFC,
+	0xF8F8F8F8F8F8F8F8,
+	0xF0F0F0F0F0F0F0F0,
+	0xE0E0E0E0E0E0E0E0,
+	0xC0C0C0C0C0C0C0C0,
+	0x8080808080808080,
+}
+
+var swarRightMask = [8]uint64{
+	0x0000000000000000,
+	0x0101010101010101,
+	0x0303030303030303,
+	0x0707070707070707,
+	0x0F0F0F0F0F0F0F0F,
+	0x1F1F1F1F1F1F1F1F,
+	0x3F3F3F3F3F3F3F3F,
+	0x7F7F7F7F7F7F7F7F,
+}
+
+type fastRand struct {
+	s [4]uint64
+}
+
+var fastRandPool = sync.Pool{
+	New: func() any {
+		var seed [32]byte
+		_, _ = rand.Read(seed[:])
+		r := &fastRand{
+			s: [4]uint64{
+				binary.LittleEndian.Uint64(seed[0:8]),
+				binary.LittleEndian.Uint64(seed[8:16]),
+				binary.LittleEndian.Uint64(seed[16:24]),
+				binary.LittleEndian.Uint64(seed[24:32]),
+			},
+		}
+		if (r.s[0] | r.s[1] | r.s[2] | r.s[3]) == 0 {
+			r.s[0] = 0x9e3779b97f4a7c15
+		}
+		return r
+	},
+}
+
+func (r *fastRand) next() uint64 {
+	result := bits.RotateLeft64(r.s[1]*5, 7) * 9
+	t := r.s[1] << 17
+	r.s[2] ^= r.s[0]
+	r.s[3] ^= r.s[1]
+	r.s[1] ^= r.s[2]
+	r.s[0] ^= r.s[3]
+	r.s[2] ^= t
+	r.s[3] = bits.RotateLeft64(r.s[3], 45)
+	return result
+}
+
+func (r *fastRand) fill(p []byte) {
+	for len(p) >= 8 {
+		binary.LittleEndian.PutUint64(p, r.next())
+		p = p[8:]
+	}
+	if len(p) > 0 {
+		v := r.next()
+		for i := range p {
+			p[i] = byte(v)
+			v >>= 8
+		}
+	}
+}
+
+func lcm8(n int) int {
+	switch n & 7 {
+	case 0:
+		return n
+	case 4:
+		return n * 2
+	case 2, 6:
+		return n * 4
+	default:
+		return n * 8
+	}
+}
+
+func fillKeyTile(dst []byte, secret []byte, secretIdx, tileLen int) {
+	pos := copy(dst[:tileLen], secret[secretIdx:])
+	pos += copy(dst[pos:tileLen], secret[:secretIdx])
+	for pos < tileLen {
+		pos += copy(dst[pos:tileLen], dst[:pos])
+	}
+	copy(dst[tileLen:tileLen*2], dst[:tileLen])
+}
 
 type ObfsParams struct {
 	PadMin        uint8
@@ -129,41 +223,119 @@ func appendEncodePayloadWithParams(dst []byte, payload []byte, secret []byte, no
 	if params.DynamicRotate {
 		padMinNow = minInt(padMinNow, maxNow)
 	}
-	lead, err := randByteRange(padMinNow, maxNow)
-	if err != nil {
-		return nil, err
+
+	rng := fastRandPool.Get().(*fastRand)
+	var lead, tail byte
+	if padMinNow == maxNow {
+		lead = byte(padMinNow)
+		tail = byte(padMinNow)
+	} else {
+		span := uint64(maxNow - padMinNow + 1)
+		rv := rng.next()
+		lead = byte(padMinNow) + byte((rv&0xFF)%span)
+		tail = byte(padMinNow) + byte(((rv>>8)&0xFF)%span)
 	}
-	tail, err := randByteRange(padMinNow, maxNow)
-	if err != nil {
-		return nil, err
-	}
+
 	realLen := len(payload)
 	startLen := len(dst)
-	dst = append(dst, make([]byte, 4+1+1+int(lead)+realLen+int(tail))...)
+	prefixLen := 6 + int(lead)
+	need := prefixLen + realLen + int(tail)
+	if cap(dst)-startLen < need {
+		newCap := cap(dst) * 2
+		if newCap < startLen+need {
+			newCap = startLen + need
+		}
+		grown := make([]byte, startLen, newCap)
+		copy(grown, dst)
+		dst = grown
+	}
+	dst = dst[:startLen+need]
 	out := dst[startLen:]
+
 	binary.BigEndian.PutUint32(out[0:4], uint32(realLen))
 	out[4] = lead
 	out[5] = tail
 	if lead > 0 {
-		if _, err := rand.Read(out[6 : 6+int(lead)]); err != nil {
-			return nil, err
-		}
+		rng.fill(out[6:prefixLen])
 	}
-	copy(out[6+int(lead):6+int(lead)+realLen], payload)
 	if tail > 0 {
-		if _, err := rand.Read(out[6+int(lead)+realLen:]); err != nil {
-			return nil, err
-		}
+		rng.fill(out[prefixLen+realLen:])
 	}
+	fastRandPool.Put(rng)
 
 	rangeWidth := params.RotateMax - params.RotateMin + 1
 	rot := uint((nonce % uint32(rangeWidth)) + uint32(params.RotateMin))
-	secretIdx := int(nonce) % len(secret)
-	for i := 0; i < len(out); i++ {
-		b := out[i] ^ secret[secretIdx]
-		out[i] = bits.RotateLeft8(b, int(rot))
+	sLen := len(secret)
+	secretIdx := int(uint64(nonce) % uint64(sLen))
+
+	tileLen := lcm8(sLen)
+	if realLen >= 24 && tileLen <= 256 {
+		var keyBuf [512]byte
+		fillKeyTile(keyBuf[:], secret, secretIdx, tileLen)
+
+		kOff := 0
+		for i := 0; i < prefixLen; i++ {
+			out[i] = bits.RotateLeft8(out[i]^keyBuf[kOff], int(rot))
+			kOff++
+			if kOff == tileLen {
+				kOff = 0
+			}
+		}
+
+		dstPay := out[prefixLen : prefixLen+realLen]
+		lMask := swarLeftMask[rot]
+		rMask := swarRightMask[rot]
+		rShift := 8 - rot
+		i := 0
+		for i+8 <= realLen {
+			w := binary.LittleEndian.Uint64(payload[i:]) ^ binary.LittleEndian.Uint64(keyBuf[kOff:])
+			w = ((w << rot) & lMask) | ((w >> rShift) & rMask)
+			binary.LittleEndian.PutUint64(dstPay[i:], w)
+			i += 8
+			kOff += 8
+			if kOff >= tileLen {
+				kOff -= tileLen
+			}
+		}
+		for ; i < realLen; i++ {
+			dstPay[i] = bits.RotateLeft8(payload[i]^keyBuf[kOff], int(rot))
+			kOff++
+			if kOff == tileLen {
+				kOff = 0
+			}
+		}
+
+		tailBuf := out[prefixLen+realLen:]
+		for j := 0; j < len(tailBuf); j++ {
+			tailBuf[j] = bits.RotateLeft8(tailBuf[j]^keyBuf[kOff], int(rot))
+			kOff++
+			if kOff == tileLen {
+				kOff = 0
+			}
+		}
+		return dst, nil
+	}
+
+	for i := 0; i < prefixLen; i++ {
+		out[i] = bits.RotateLeft8(out[i]^secret[secretIdx], int(rot))
 		secretIdx++
-		if secretIdx == len(secret) {
+		if secretIdx == sLen {
+			secretIdx = 0
+		}
+	}
+	dstPay := out[prefixLen : prefixLen+realLen]
+	for i := 0; i < realLen; i++ {
+		dstPay[i] = bits.RotateLeft8(payload[i]^secret[secretIdx], int(rot))
+		secretIdx++
+		if secretIdx == sLen {
+			secretIdx = 0
+		}
+	}
+	tailBuf := out[prefixLen+realLen:]
+	for i := 0; i < len(tailBuf); i++ {
+		tailBuf[i] = bits.RotateLeft8(tailBuf[i]^secret[secretIdx], int(rot))
+		secretIdx++
+		if secretIdx == sLen {
 			secretIdx = 0
 		}
 	}
@@ -175,6 +347,10 @@ func decodePayload(payload []byte, secret []byte, nonce uint32) ([]byte, error) 
 }
 
 func decodePayloadWithParams(payload []byte, secret []byte, nonce uint32, params ObfsParams) ([]byte, error) {
+	return decodePayloadInPlaceWithParams(append([]byte(nil), payload...), secret, nonce, params)
+}
+
+func decodePayloadInPlaceWithParams(buf []byte, secret []byte, nonce uint32, params ObfsParams) ([]byte, error) {
 	params, err := params.Normalize()
 	if err != nil {
 		return nil, err
@@ -182,24 +358,50 @@ func decodePayloadWithParams(payload []byte, secret []byte, nonce uint32, params
 	if len(secret) == 0 {
 		return nil, fmt.Errorf("empty secret")
 	}
-	if len(payload) < 6 {
+	if len(buf) < 6 {
 		return nil, fmt.Errorf("payload too short")
 	}
-	buf := make([]byte, len(payload))
-	copy(buf, payload)
 	rangeWidth := params.RotateMax - params.RotateMin + 1
 	rot := uint((nonce % uint32(rangeWidth)) + uint32(params.RotateMin))
-	secretIdx := int(nonce) % len(secret)
-	for i := 0; i < len(buf); i++ {
-		b := bits.RotateLeft8(buf[i], -int(rot))
-		buf[i] = b ^ secret[secretIdx]
-		secretIdx++
-		if secretIdx == len(secret) {
-			secretIdx = 0
+	sLen := len(secret)
+	secretIdx := int(uint64(nonce) % uint64(sLen))
+
+	tileLen := lcm8(sLen)
+	if len(buf) >= 24 && tileLen <= 256 {
+		var keyBuf [512]byte
+		fillKeyTile(keyBuf[:], secret, secretIdx, tileLen)
+
+		decRot := 8 - rot
+		lMask := swarLeftMask[decRot]
+		rMask := swarRightMask[decRot]
+		rShift := rot
+		i, kOff := 0, 0
+		for i+8 <= len(buf) {
+			w := binary.LittleEndian.Uint64(buf[i:])
+			w = (((w << decRot) & lMask) | ((w >> rShift) & rMask)) ^ binary.LittleEndian.Uint64(keyBuf[kOff:])
+			binary.LittleEndian.PutUint64(buf[i:], w)
+			i += 8
+			kOff += 8
+			if kOff == tileLen {
+				kOff = 0
+			}
+		}
+		for ; i < len(buf); i++ {
+			buf[i] = bits.RotateLeft8(buf[i], -int(rot)) ^ keyBuf[kOff]
+			kOff++
+		}
+	} else {
+		for i := 0; i < len(buf); i++ {
+			b := bits.RotateLeft8(buf[i], -int(rot))
+			buf[i] = b ^ secret[secretIdx]
+			secretIdx++
+			if secretIdx == sLen {
+				secretIdx = 0
+			}
 		}
 	}
 
-	realLen := int(binary.BigEndian.Uint32(buf[0:4]))
+	realLen := binary.BigEndian.Uint32(buf[0:4])
 	lead := int(buf[4])
 	tail := int(buf[5])
 
@@ -213,24 +415,21 @@ func decodePayloadWithParams(payload []byte, secret []byte, nonce uint32, params
 	}
 
 	start := 6 + lead
-	end := start + realLen
-	if start < 0 || end > len(buf)-tail {
+	if start+tail > len(buf) || uint64(realLen) > uint64(len(buf)-start-tail) {
 		return nil, fmt.Errorf("invalid frame boundaries")
 	}
-	out := make([]byte, realLen)
-	copy(out, buf[start:end])
-	return out, nil
+	end := start + int(realLen)
+	return buf[start:end:end], nil
 }
 
 func randByte(max int) (byte, error) {
 	if max <= 0 || max > 256 {
 		return 0, fmt.Errorf("invalid random max")
 	}
-	b := make([]byte, 1)
-	if _, err := rand.Read(b); err != nil {
-		return 0, err
-	}
-	return byte(int(b[0]) % max), nil
+	rng := fastRandPool.Get().(*fastRand)
+	v := byte((rng.next() & 0xFF) % uint64(max))
+	fastRandPool.Put(rng)
+	return v, nil
 }
 
 func randByteRange(min, max int) (byte, error) {

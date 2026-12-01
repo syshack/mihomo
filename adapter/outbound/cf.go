@@ -18,23 +18,68 @@ type CF struct {
 	pool     *cftransport.Pool
 	clientMu sync.Mutex
 	cfOpt    cftransport.Option
+	start    *cfPoolStart
+	closed   bool
 }
 
-func (c *CF) getClient() (*cftransport.Pool, error) {
-	c.clientMu.Lock()
-	defer c.clientMu.Unlock()
+type cfPoolStart struct {
+	done   chan struct{}
+	cancel context.CancelFunc
+	pool   *cftransport.Pool
+	err    error
+}
 
-	if c.pool != nil {
-		return c.pool, nil
-	}
-
-	pool, err := cftransport.NewPool(c.cfOpt)
-	if err != nil {
+func (c *CF) getClient(ctx context.Context) (*cftransport.Pool, error) {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	c.clientMu.Lock()
+	if c.closed {
+		c.clientMu.Unlock()
+		return nil, net.ErrClosed
+	}
+	if pool := c.pool; pool != nil {
+		c.clientMu.Unlock()
+		return pool, nil
+	}
+	start := c.start
+	if start == nil {
+		startCtx, cancel := context.WithCancel(context.Background())
+		start = &cfPoolStart{done: make(chan struct{}), cancel: cancel}
+		c.start = start
+		go c.startPool(startCtx, start)
+	}
+	c.clientMu.Unlock()
 
-	c.pool = pool
-	return c.pool, nil
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-start.done:
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return start.pool, start.err
+	}
+}
+
+func (c *CF) startPool(ctx context.Context, start *cfPoolStart) {
+	defer start.cancel()
+	pool, err := cftransport.NewPoolContext(ctx, c.cfOpt)
+
+	c.clientMu.Lock()
+	c.start = nil
+	if c.closed {
+		start.err = net.ErrClosed
+	} else {
+		start.pool, start.err = pool, err
+		c.pool = pool
+		pool = nil
+	}
+	close(start.done)
+	c.clientMu.Unlock()
+	if pool != nil {
+		_ = pool.Close()
+	}
 }
 
 type CFOption struct {
@@ -43,6 +88,7 @@ type CFOption struct {
 	Server                  string `proxy:"server"`
 	Port                    int    `proxy:"port"`
 	Secret                  string `proxy:"secret"`
+	LegacyHandshake         bool   `proxy:"legacy_handshake,omitempty"`
 	OpenTimeoutMs           int    `proxy:"open_timeout_ms,omitempty"`
 	IdleTimeoutMs           int    `proxy:"idle_timeout_ms,omitempty"`
 	WriteTimeoutMs          int    `proxy:"write_timeout_ms,omitempty"`
@@ -67,7 +113,7 @@ type CFOption struct {
 }
 
 func (c *CF) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
-	client, err := c.getClient()
+	client, err := c.getClient(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -84,7 +130,7 @@ func (c *CF) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.P
 		return nil, err
 	}
 
-	client, err := c.getClient()
+	client, err := c.getClient(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -106,7 +152,11 @@ func (c *CF) SupportUOT() bool {
 
 func (c *CF) Close() error {
 	c.clientMu.Lock()
+	c.closed = true
 	pool := c.pool
+	if c.start != nil {
+		c.start.cancel()
+	}
 	c.pool = nil
 	c.clientMu.Unlock()
 
@@ -139,6 +189,7 @@ func NewCF(option CFOption) (*CF, error) {
 	}
 
 	outbound.cfOpt = cftransport.Option{
+		LegacyHandshake:         option.LegacyHandshake,
 		ServerAddr:              addr,
 		Secret:                  option.Secret,
 		Dialer:                  outbound.dialer,
