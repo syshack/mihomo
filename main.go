@@ -214,7 +214,8 @@ func main() {
 	}
 
 	if err := hub.Parse(configBytes, options...); err != nil {
-		log.Fatalln("Parse config error: %s", err.Error())
+		executor.Shutdown()
+		log.Fatalln("启动失败: %s", err.Error())
 	}
 
 	if updater.GeoAutoUpdate() {
