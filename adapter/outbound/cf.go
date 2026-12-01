@@ -137,7 +137,7 @@ func (c *CF) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.P
 
 	pc := newCFMuxPacketConn(client)
 
-	return newPacketConn(N.NewThreadSafePacketConn(pc), c), nil
+	return NewPacketConn(N.NewThreadSafePacketConn(pc), c), nil
 }
 
 func (c *CF) ProxyInfo() C.ProxyInfo {
