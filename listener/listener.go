@@ -494,7 +494,7 @@ func ReCreateMixed(port int, tunnel C.Tunnel) {
 	log.Infoln("Mixed(http+socks) proxy listening at: %s", mixedListener.Address())
 }
 
-func ReCreateTun(tunConf LC.Tun, tunnel C.Tunnel) {
+func ReCreateTun(tunConf LC.Tun, tunnel C.Tunnel) (err error) {
 	tunConf.Sort()
 
 	tunMux.Lock()
@@ -503,10 +503,8 @@ func ReCreateTun(tunConf LC.Tun, tunnel C.Tunnel) {
 		tunMux.Unlock()
 	}()
 
-	var err error
 	defer func() {
 		if err != nil {
-			log.Errorln("Start TUN listening error: %s", err.Error())
 			tunConf.Enable = false
 		}
 	}()
@@ -515,22 +513,23 @@ func ReCreateTun(tunConf LC.Tun, tunnel C.Tunnel) {
 		if tunLister != nil { // some default value in dialer maybe changed when config reload, reset at here
 			tunLister.OnReload()
 		}
-		return
+		return nil
 	}
 
 	closeTunListener()
 
 	if !tunConf.Enable {
-		return
+		return nil
 	}
 
 	lister, err := sing_tun.New(tunConf, tunnel)
 	if err != nil {
-		return
+		return fmt.Errorf("启动 TUN 网卡失败: %w", err)
 	}
 	tunLister = lister
 
 	log.Infoln("[TUN] Tun adapter listening at: %s", tunLister.Address())
+	return nil
 }
 
 func PatchTunnel(tunnels []LC.Tunnel, tunnel C.Tunnel) {
