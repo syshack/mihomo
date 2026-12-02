@@ -63,7 +63,7 @@ func (o Option) dialTCP(ctx context.Context) (net.Conn, error) {
 	if tc, ok := conn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 		_ = tc.SetKeepAlive(true)
-		_ = tc.SetKeepAlivePeriod(30 * time.Second)
+		_ = tc.SetKeepAlivePeriod(60 * time.Second)
 	}
 	return conn, nil
 }
@@ -262,6 +262,11 @@ func putTimer(t *time.Timer) {
 	timerPool.Put(t)
 }
 
+type reconnAttempt struct {
+	done chan struct{}
+	err  error
+}
+
 type Client struct {
 	opt Option
 
@@ -270,12 +275,13 @@ type Client struct {
 	hello     HelloOptions
 	halfClose bool
 
-	conn      net.Conn
-	reader    *bufio.Reader
-	writer    *bufio.Writer
-	connState atomic.Pointer[tunnelConnState]
-	connected atomic.Bool
-	connMu    sync.RWMutex
+	conn           net.Conn
+	reader         *bufio.Reader
+	writer         *bufio.Writer
+	connState      atomic.Pointer[tunnelConnState]
+	connected      atomic.Bool
+	lastActivityNS atomic.Int64
+	connMu         sync.RWMutex
 
 	nonceGen *nonceGen
 	nonceWin *NonceWindow
@@ -283,7 +289,9 @@ type Client struct {
 	writeQ chan writeReq
 	ctrlQ  chan writeReq
 
-	reconnMu sync.Mutex
+	reconnMu      sync.Mutex
+	reconnStateMu sync.Mutex
+	reconnWait    *reconnAttempt
 
 	nextConnID atomic.Uint32
 
@@ -406,6 +414,7 @@ func newClient(ctx context.Context, opt Option) (*Client, error) {
 		halfClose: halfClose,
 	})
 	tc.connected.Store(true)
+	tc.lastActivityNS.Store(time.Now().UnixNano())
 	tc.nextConnID.Store(1)
 	tc.connGen.Store(1)
 
@@ -420,6 +429,11 @@ func (tc *Client) OpenStream(ctx context.Context, target string) (net.Conn, erro
 	addrPayload, err := EncodeAddress(target)
 	if err != nil {
 		return nil, err
+	}
+	if !tc.connected.Load() {
+		if err := tc.ensureConnected(ctx); err != nil {
+			return nil, err
+		}
 	}
 	_, _, _, gen, halfClose := tc.activeConnState()
 	id := tc.allocConnID()
@@ -443,6 +457,11 @@ func (tc *Client) OpenPacket(ctx context.Context, target string) (net.PacketConn
 	if err != nil {
 		return nil, err
 	}
+	if !tc.connected.Load() {
+		if err := tc.ensureConnected(ctx); err != nil {
+			return nil, err
+		}
+	}
 	gen := tc.connGen.Load()
 	id := tc.allocConnID()
 	s := &udpSession{
@@ -463,6 +482,11 @@ func (tc *Client) OpenPacket(ctx context.Context, target string) (net.PacketConn
 // OpenPacketAny 打开单条多目标全锥形 UDP 会话，发包按 WriteTo 的目标地址动态编码，
 // 回包保留服务端返回的真实源地址。
 func (tc *Client) OpenPacketAny(ctx context.Context) (net.PacketConn, error) {
+	if !tc.connected.Load() {
+		if err := tc.ensureConnected(ctx); err != nil {
+			return nil, err
+		}
+	}
 	gen := tc.connGen.Load()
 	id := tc.allocConnID()
 	s := &udpSession{
@@ -824,6 +848,8 @@ func (tc *Client) handleWriteReqState(req writeReq, scratch []byte) ([]byte, *bu
 	}
 	if err != nil {
 		go tc.handleDisconnect(conn, err)
+	} else if req.f.Type != TypePing && req.f.Type != TypePong {
+		tc.lastActivityNS.Store(time.Now().UnixNano())
 	}
 	if req.res != nil {
 		req.res <- err
@@ -869,15 +895,24 @@ func (tc *Client) writerLoop() {
 	}
 	scratch := make([]byte, 0, scratchCap)
 	handleAndSync := func(req writeReq) bool {
-		var writer *bufio.Writer
 		var flushed, ok bool
-		scratch, writer, flushed, ok = tc.handleWriteReqState(req, scratch)
+		scratch, _, flushed, ok = tc.handleWriteReqState(req, scratch)
 		if flushed {
 			disarmFlush()
-		} else if ok {
-			armFlush(writer)
 		}
 		return ok
+	}
+	flushPending := func() {
+		conn, writer, _, _, _ := tc.activeConnState()
+		if !tc.connected.Load() || conn == nil || writer == nil || writer.Buffered() == 0 {
+			disarmFlush()
+			return
+		}
+		if err := writer.Flush(); err != nil {
+			go tc.handleDisconnect(conn, err)
+			return
+		}
+		disarmFlush()
 	}
 	drainBatch := func() {
 		for i := 0; i < 64; i++ {
@@ -895,8 +930,15 @@ func (tc *Client) writerLoop() {
 					return
 				}
 			default:
+				flushPending()
 				return
 			}
+		}
+		if len(tc.ctrlQ) == 0 && len(tc.writeQ) == 0 {
+			flushPending()
+		} else {
+			_, writer, _, _, _ := tc.activeConnState()
+			armFlush(writer)
 		}
 	}
 
@@ -973,6 +1015,9 @@ func (tc *Client) readLoop(conn net.Conn, reader *bufio.Reader, gen uint64, para
 		if err := tc.dispatchFrame(gen, f); err != nil {
 			tc.handleDisconnect(conn, err)
 			return
+		}
+		if f.Type != TypePing && f.Type != TypePong {
+			tc.lastActivityNS.Store(time.Now().UnixNano())
 		}
 	}
 }
@@ -1106,6 +1151,141 @@ func (tc *Client) dispatchFrame(gen uint64, f Frame) error {
 	return nil
 }
 
+func (tc *Client) activeSessionCount() int {
+	tc.sessionsMu.RLock()
+	n := len(tc.sessions) + len(tc.udpSession)
+	tc.sessionsMu.RUnlock()
+	return n
+}
+
+func (tc *Client) dialAndInstall(ctx context.Context) error {
+	conn, negotiatedObfs, halfClose, err := tc.opt.connect(ctx, tc.secret, tc.hello)
+	if err != nil {
+		return err
+	}
+	reader := bufio.NewReaderSize(conn, tc.opt.readerBufSize())
+	writer := newBufferedWriter(conn, tc.opt.writerBufSize(), tc.opt.WriteTimeout)
+	tc.connMu.Lock()
+	select {
+	case <-tc.closed:
+		tc.connMu.Unlock()
+		_ = conn.Close()
+		return net.ErrClosed
+	default:
+	}
+	tc.conn = conn
+	tc.reader = reader
+	tc.writer = writer
+	tc.obfs = negotiatedObfs
+	tc.halfClose = halfClose
+	gen := tc.connGen.Load()
+	tc.connState.Store(&tunnelConnState{
+		conn:      conn,
+		writer:    writer,
+		obfs:      negotiatedObfs,
+		gen:       gen,
+		halfClose: halfClose,
+	})
+	tc.lastActivityNS.Store(time.Now().UnixNano())
+	tc.connected.Store(true)
+	tc.connMu.Unlock()
+	go tc.readLoop(conn, reader, gen, negotiatedObfs)
+	return nil
+}
+
+// ensureConnected 在隧道处于空闲休眠或断线状态时按需建连，并发调用合并为单次拨号。
+func (tc *Client) ensureConnected(ctx context.Context) error {
+	if tc.connected.Load() {
+		return nil
+	}
+	select {
+	case <-tc.closed:
+		return net.ErrClosed
+	default:
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	tc.reconnStateMu.Lock()
+	if tc.connected.Load() {
+		tc.reconnStateMu.Unlock()
+		return nil
+	}
+	w := tc.reconnWait
+	if w == nil {
+		w = &reconnAttempt{done: make(chan struct{})}
+		tc.reconnWait = w
+		go tc.runLazyReconnect(w)
+	}
+	tc.reconnStateMu.Unlock()
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-tc.closed:
+		return net.ErrClosed
+	case <-w.done:
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return w.err
+	}
+}
+
+func (tc *Client) runLazyReconnect(w *reconnAttempt) {
+	tc.reconnMu.Lock()
+	var err error
+	select {
+	case <-tc.closed:
+		err = net.ErrClosed
+	default:
+		if !tc.connected.Load() {
+			err = tc.dialAndInstall(tc.ctx)
+		}
+	}
+	tc.reconnMu.Unlock()
+
+	tc.reconnStateMu.Lock()
+	w.err = err
+	if tc.reconnWait == w {
+		tc.reconnWait = nil
+	}
+	close(w.done)
+	tc.reconnStateMu.Unlock()
+}
+
+func (tc *Client) enterIdleSleep(idleConn net.Conn) {
+	tc.reconnMu.Lock()
+	defer tc.reconnMu.Unlock()
+
+	select {
+	case <-tc.closed:
+		return
+	default:
+	}
+
+	tc.connMu.Lock()
+	if tc.conn != idleConn || tc.activeSessionCount() > 0 {
+		tc.connMu.Unlock()
+		return
+	}
+	tc.connected.Store(false)
+	tc.connGen.Add(1)
+	c := tc.conn
+	tc.conn = nil
+	tc.reader = nil
+	tc.writer = nil
+	tc.connState.Store(nil)
+	tc.connMu.Unlock()
+
+	if c != nil {
+		_ = c.Close()
+	}
+	tc.nonceWin.reset()
+	log.Debugln("[CF] tunnel entered idle sleep")
+}
+
 func (tc *Client) handleDisconnect(deadConn net.Conn, _ error) {
 	tc.reconnMu.Lock()
 	defer tc.reconnMu.Unlock()
@@ -1121,6 +1301,7 @@ func (tc *Client) handleDisconnect(deadConn net.Conn, _ error) {
 		tc.connMu.Unlock()
 		return
 	}
+	hadActive := tc.activeSessionCount() > 0
 	tc.connected.Store(false)
 	tc.connGen.Add(1)
 	discErr := errors.New("tunnel disconnected")
@@ -1137,58 +1318,14 @@ func (tc *Client) handleDisconnect(deadConn net.Conn, _ error) {
 	log.Warnln("[CF] tunnel disconnected")
 	tc.closeAllSessions(discErr)
 
-	backoff := tc.opt.ReconnectInitialBackoff
-	for {
-		select {
-		case <-tc.closed:
-			return
-		default:
-		}
+	// 无活跃会话时不后台空转重连，等待下次业务请求按需拉起以节省电量。
+	if !hadActive {
+		return
+	}
 
-		conn, negotiatedObfs, halfClose, err := tc.opt.connect(tc.ctx, tc.secret, tc.hello)
-		if err == nil {
-			reader := bufio.NewReaderSize(conn, tc.opt.readerBufSize())
-			writer := newBufferedWriter(conn, tc.opt.writerBufSize(), tc.opt.WriteTimeout)
-			tc.connMu.Lock()
-			select {
-			case <-tc.closed:
-				tc.connMu.Unlock()
-				_ = conn.Close()
-				return
-			default:
-			}
-			tc.conn = conn
-			tc.reader = reader
-			tc.writer = writer
-			tc.obfs = negotiatedObfs
-			tc.halfClose = halfClose
-			gen := tc.connGen.Load()
-			tc.connState.Store(&tunnelConnState{
-				conn:      conn,
-				writer:    writer,
-				obfs:      negotiatedObfs,
-				gen:       gen,
-				halfClose: halfClose,
-			})
-			tc.connected.Store(true)
-			tc.connMu.Unlock()
-			go tc.readLoop(conn, reader, gen, negotiatedObfs)
-			return
-		}
-
-		timer := time.NewTimer(jitterDuration(backoff))
-		select {
-		case <-tc.closed:
-			timer.Stop()
-			return
-		case <-timer.C:
-		}
-		if backoff < tc.opt.ReconnectMaxBackoff {
-			backoff *= 2
-			if backoff > tc.opt.ReconnectMaxBackoff {
-				backoff = tc.opt.ReconnectMaxBackoff
-			}
-		}
+	// 有活跃会话断线时立即尝试一次快速重连；若网络仍不可用则退回按需重连。
+	if err := tc.dialAndInstall(tc.ctx); err != nil {
+		log.Debugln("[CF] immediate reconnect deferred to lazy wake: %v", err)
 	}
 }
 
@@ -1199,6 +1336,13 @@ func (tc *Client) heartbeatLoop() {
 	}
 	if interval > 30*time.Second {
 		interval = 30 * time.Second
+	}
+	idleSleepAfter := tc.opt.IdleTimeout / 2
+	if idleSleepAfter < 30*time.Second {
+		idleSleepAfter = 30 * time.Second
+	}
+	if idleSleepAfter > 90*time.Second {
+		idleSleepAfter = 90 * time.Second
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -1213,10 +1357,25 @@ func (tc *Client) heartbeatLoop() {
 			tc.connMu.RLock()
 			c, gen := tc.conn, tc.connGen.Load()
 			tc.connMu.RUnlock()
-			if _, err := tc.sendFrame(tc.ctx, gen, Frame{Type: TypePing, ConnID: 0, Nonce: tc.nonceGen.Next()}, 0); err != nil {
-				if c != nil {
-					tc.handleDisconnect(c, err)
+			if c == nil {
+				continue
+			}
+			last := tc.lastActivityNS.Load()
+			idle := time.Duration(0)
+			if last > 0 {
+				idle = time.Since(time.Unix(0, last))
+			}
+			if tc.activeSessionCount() == 0 {
+				if last > 0 && idle >= idleSleepAfter {
+					tc.enterIdleSleep(c)
 				}
+				continue
+			}
+			if last > 0 && idle < interval {
+				continue
+			}
+			if _, err := tc.sendFrame(tc.ctx, gen, Frame{Type: TypePing, ConnID: 0, Nonce: tc.nonceGen.Next()}, 0); err != nil {
+				tc.handleDisconnect(c, err)
 			}
 		}
 	}

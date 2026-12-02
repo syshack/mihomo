@@ -265,3 +265,148 @@ func TestOpenPacketAnySingleSessionMultiDest(t *testing.T) {
 		}
 	}
 }
+
+func TestIdleDisconnectSkipsRedialAndWakesLazily(t *testing.T) {
+	conn, peer := net.Pipe()
+	defer peer.Close()
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var dialCalls atomic.Int32
+	conn2, peer2 := net.Pipe()
+	defer peer2.Close()
+	go func() {
+		_, _ = io.ReadFull(peer2, make([]byte, clientHelloLen))
+	}()
+
+	tc := &Client{
+		opt: Option{
+			Secret:          "secret",
+			LegacyHandshake: true,
+			OpenTimeout:     5 * time.Second,
+			WriteTimeout:    time.Second,
+			IdleTimeout:     time.Minute,
+			FlushBatch:      4096,
+			Dialer: contextTestDialer(func(context.Context) (net.Conn, error) {
+				dialCalls.Add(1)
+				return conn2, nil
+			}),
+		},
+		secret:     []byte("secret"),
+		conn:       conn,
+		ctx:        runCtx,
+		cancel:     cancel,
+		closed:     make(chan struct{}),
+		writeQ:     make(chan writeReq, 4),
+		ctrlQ:      make(chan writeReq, 4),
+		nonceGen:   newNonceGen(),
+		nonceWin:   NewNonceWindow(),
+		sessions:   make(map[uint32]*session),
+		udpSession: make(map[uint32]*udpSession),
+	}
+	tc.connected.Store(true)
+	tc.connGen.Store(1)
+	defer tc.Close()
+
+	// 零活跃会话断线时不应后台重连。
+	tc.handleDisconnect(conn, io.EOF)
+	if dialCalls.Load() != 0 || tc.connected.Load() {
+		t.Fatalf("零活跃会话断线不应重连: calls=%d connected=%v", dialCalls.Load(), tc.connected.Load())
+	}
+
+	// 调用 ensureConnected 应按需唤醒并完成重连。
+	ctx, wakeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer wakeCancel()
+	if err := tc.ensureConnected(ctx); err != nil {
+		t.Fatalf("ensureConnected failed: %v", err)
+	}
+	if dialCalls.Load() != 1 || !tc.connected.Load() {
+		t.Fatalf("按需唤醒状态错误: calls=%d connected=%v", dialCalls.Load(), tc.connected.Load())
+	}
+}
+
+func TestEnterIdleSleepGuardsActiveSession(t *testing.T) {
+	conn, peer := net.Pipe()
+	defer peer.Close()
+	tc := newFrameTestClient(t)
+	tc.conn = conn
+
+	// 有活跃会话时不得进入休眠。
+	tc.addSession(1, &session{id: 1, gen: 1, done: make(chan struct{})})
+	tc.enterIdleSleep(conn)
+	if !tc.connected.Load() {
+		t.Fatal("有活跃会话时误入休眠")
+	}
+
+	// 会话清空后应正常关闭空闲连接进入休眠。
+	tc.removeSession(1, io.EOF)
+	tc.enterIdleSleep(conn)
+	if tc.connected.Load() {
+		t.Fatal("零活跃会话时未进入休眠")
+	}
+}
+
+func TestWriterLoopFlushesImmediatelyWhenQueueDrained(t *testing.T) {
+	conn, peer := net.Pipe()
+	defer peer.Close()
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	bw := newBufferedWriter(conn, 64*1024, time.Second)
+	tc := &Client{
+		opt: Option{
+			FlushInterval: 10 * time.Second, // 极大间隔，验证不会等待定时器
+			FlushBatch:    64 * 1024,
+			ReadBufSize:   4096,
+			WriteTimeout:  time.Second,
+		},
+		secret:     []byte("secret"),
+		obfs:       defaultObfsParams(),
+		conn:       conn,
+		writer:     bw,
+		ctx:        runCtx,
+		cancel:     cancel,
+		closed:     make(chan struct{}),
+		writeQ:     make(chan writeReq, 16),
+		ctrlQ:      make(chan writeReq, 16),
+		nonceWin:   NewNonceWindow(),
+		sessions:   make(map[uint32]*session),
+		udpSession: make(map[uint32]*udpSession),
+	}
+	tc.connState.Store(&tunnelConnState{
+		conn:   conn,
+		writer: bw,
+		obfs:   tc.obfs,
+		gen:    1,
+	})
+	tc.connected.Store(true)
+	tc.connGen.Store(1)
+	go tc.writerLoop()
+	defer tc.Close()
+
+	readDone := make(chan error, 1)
+	go func() {
+		_ = peer.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		f, err := readFrameWithParams(peer, tc.secret, tc.obfs)
+		if err != nil {
+			readDone <- err
+			return
+		}
+		if f.Type != TypeData || string(f.Payload) != "hi" {
+			readDone <- errors.New("unexpected frame")
+			return
+		}
+		readDone <- nil
+	}()
+
+	start := time.Now()
+	if _, err := tc.sendFrame(context.Background(), 1, Frame{Type: TypeData, ConnID: 1, Nonce: 1, Payload: []byte("hi")}, time.Second); err != nil {
+		t.Fatalf("sendFrame failed: %v", err)
+	}
+	if err := <-readDone; err != nil {
+		t.Fatalf("小包未在队列排空后立即刷出: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("小包刷出耗时过长: %s", elapsed)
+	}
+}

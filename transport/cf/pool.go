@@ -123,6 +123,9 @@ func (p *Pool) fillOne(opt Option) {
 func (p *Pool) nextClient() *Client {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if len(p.clients) == 0 || p.ctx.Err() != nil {
+		return nil
+	}
 	for range p.clients {
 		client := p.clients[p.next]
 		p.next = (p.next + 1) % len(p.clients)
@@ -130,7 +133,10 @@ func (p *Pool) nextClient() *Client {
 			return client
 		}
 	}
-	return nil
+	// 所有隧道均处于空闲休眠或断线状态时，轮询返回一个实例由 Open* 按需唤醒。
+	client := p.clients[p.next]
+	p.next = (p.next + 1) % len(p.clients)
+	return client
 }
 
 func (p *Pool) OpenStream(ctx context.Context, target string) (net.Conn, error) {
