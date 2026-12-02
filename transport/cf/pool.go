@@ -149,6 +149,14 @@ func (p *Pool) OpenPacket(ctx context.Context, target string) (net.PacketConn, e
 	return c.OpenPacket(ctx, target)
 }
 
+func (p *Pool) OpenPacketAny(ctx context.Context) (net.PacketConn, error) {
+	c := p.nextClient()
+	if c == nil {
+		return nil, errors.New("no tunnel available")
+	}
+	return c.OpenPacketAny(ctx)
+}
+
 func (p *Pool) Close() error {
 	p.mu.Lock()
 	p.cancel()

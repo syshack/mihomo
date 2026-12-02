@@ -72,3 +72,41 @@ func TestParseUDPDatagramRejectsBarePayload(t *testing.T) {
 		t.Fatalf("bare payload unexpectedly accepted")
 	}
 }
+
+func TestUDPDatagramAddrFastPathAndIsolation(t *testing.T) {
+	cases := []struct {
+		name string
+		addr net.Addr
+		want string
+	}{
+		{name: "ipv4", addr: &net.UDPAddr{IP: net.IPv4(8, 8, 8, 8), Port: 53}, want: "8.8.8.8:53"},
+		{name: "ipv6", addr: &net.UDPAddr{IP: net.ParseIP("2001:4860:4860::8888"), Port: 443}, want: "[2001:4860:4860::8888]:443"},
+		{name: "domain", addr: dummyAddr("dns.google:53"), want: "dns.google:53"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hdr, err := appendUDPHeaderAddr(nil, tc.addr)
+			if err != nil {
+				t.Fatalf("appendUDPHeaderAddr: %v", err)
+			}
+			raw := append(hdr, []byte("ping")...)
+			gotAddr, body, err := parseUDPDatagramAddr(raw)
+			if err != nil {
+				t.Fatalf("parseUDPDatagramAddr: %v", err)
+			}
+			if !bytes.Equal(body, []byte("ping")) {
+				t.Fatalf("body = %q, want ping", body)
+			}
+			// 篡改底层缓冲以验证返回的 net.Addr 不引用池化内存。
+			for i := range raw {
+				raw[i] = 0xFF
+			}
+			if gotAddr.String() != tc.want {
+				t.Fatalf("addr = %s, want %s", gotAddr.String(), tc.want)
+			}
+		})
+	}
+	if _, err := appendUDPHeaderAddr(nil, nil); err == nil {
+		t.Fatal("nil addr should fail")
+	}
+}

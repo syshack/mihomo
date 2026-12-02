@@ -166,14 +166,16 @@ func (s *session) getErr() error {
 }
 
 type udpPacket struct {
-	b   []byte
-	raw *frameBuf
+	addr net.Addr
+	b    []byte
+	raw  *frameBuf
 }
 
 type udpSession struct {
-	id     uint32
-	target string
-	gen    uint64
+	id        uint32
+	target    string
+	multiDest bool
+	gen       uint64
 
 	opened chan openResult
 	readCh chan udpPacket
@@ -451,6 +453,26 @@ func (tc *Client) OpenPacket(ctx context.Context, target string) (net.PacketConn
 		return nil, net.ErrClosed
 	}
 	f := Frame{Type: TypeUDPOpen, ConnID: id, Nonce: s.outNonce.Add(1), Payload: addrPayload}
+	if err := tc.openSession(ctx, gen, f, s.opened, s.done, s.getErr); err != nil {
+		tc.removeUDPSession(id, err)
+		return nil, err
+	}
+	return newPacketConnCF(tc, s), nil
+}
+
+// OpenPacketAny 打开单条多目标全锥形 UDP 会话，发包按 WriteTo 的目标地址动态编码，
+// 回包保留服务端返回的真实源地址。
+func (tc *Client) OpenPacketAny(ctx context.Context) (net.PacketConn, error) {
+	gen := tc.connGen.Load()
+	id := tc.allocConnID()
+	s := &udpSession{
+		id: id, multiDest: true, gen: gen,
+		opened: make(chan openResult, 1), readCh: make(chan udpPacket, sessionReadQueueSize), done: make(chan struct{}),
+	}
+	if !tc.addUDPSession(id, s) {
+		return nil, net.ErrClosed
+	}
+	f := Frame{Type: TypeUDPOpen, ConnID: id, Nonce: s.outNonce.Add(1)}
 	if err := tc.openSession(ctx, gen, f, s.opened, s.done, s.getErr); err != nil {
 		tc.removeUDPSession(id, err)
 		return nil, err
@@ -1000,14 +1022,25 @@ func (tc *Client) dispatchFrame(gen uint64, f Frame) error {
 			tc.nonceWin.Remove(f.ConnID)
 			return nil
 		}
-		body, err := stripUDPDatagramHeader(f.Payload)
+		var (
+			srcAddr net.Addr
+			body    []byte
+			err     error
+		)
+		if us.multiDest {
+			srcAddr, body, err = parseUDPDatagramAddr(f.Payload)
+		} else {
+			body, err = stripUDPDatagramHeader(f.Payload)
+		}
 		if err != nil {
 			f.release()
 			log.Debugln("[CF] udp conn=%d malformed datagram: %v", f.ConnID, err)
 			return nil
 		}
 		select {
-		case us.readCh <- udpPacket{b: body, raw: f.rawBuf}:
+		case us.readCh <- udpPacket{addr: srcAddr, b: body, raw: f.rawBuf}:
+		case <-us.done:
+			f.release()
 		default:
 			f.release()
 			// datagrams have no delivery contract; drop rather than

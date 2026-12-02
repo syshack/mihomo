@@ -221,6 +221,9 @@ type packetConnCF struct {
 }
 
 func newPacketConnCF(tc *Client, s *udpSession) net.PacketConn {
+	if s.multiDest {
+		return &packetConnCF{tc: tc, s: s}
+	}
 	raddr := parseUDPAddr(s.target)
 	hdr, err := encodeUDPHeader(raddr.String())
 	return &packetConnCF{tc: tc, s: s, raddr: raddr, udpHeader: hdr, hdrErr: err}
@@ -263,6 +266,9 @@ func (c *packetConnCF) ReadFrom(p []byte) (int, net.Addr, error) {
 	case pkt := <-c.s.readCh:
 		n := copy(p, pkt.b)
 		putFrameBuf(pkt.raw)
+		if pkt.addr != nil {
+			return n, pkt.addr, nil
+		}
 		return n, raddr, nil
 	case <-c.s.done:
 		return 0, nil, c.s.getErr()
@@ -273,11 +279,11 @@ func (c *packetConnCF) ReadFrom(p []byte) (int, net.Addr, error) {
 	}
 }
 
-func (c *packetConnCF) WriteTo(p []byte, _ net.Addr) (int, error) {
+func (c *packetConnCF) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if c.closed.Load() {
 		return 0, net.ErrClosed
 	}
-	if c.hdrErr != nil {
+	if !c.s.multiDest && c.hdrErr != nil {
 		return 0, c.hdrErr
 	}
 	deadline := deadlineFromNS(c.writeDeadlineNS.Load())
@@ -285,11 +291,38 @@ func (c *packetConnCF) WriteTo(p []byte, _ net.Addr) (int, error) {
 	if err := c.tc.waitWriteJitter(c.s.done, deadline); err != nil {
 		return 0, err
 	}
-	totalLen := len(c.udpHeader) + len(p)
-	fb := getFrameBuf(totalLen)
-	wrapped := fb.b[:totalLen]
-	copy(wrapped, c.udpHeader)
-	copy(wrapped[len(c.udpHeader):], p)
+
+	var (
+		fb      *frameBuf
+		wrapped []byte
+	)
+	if c.s.multiDest {
+		fb = getFrameBuf(maxUDPAddrHeaderLen + len(p))
+		hdr, err := appendUDPHeaderAddr(fb.b[:0], addr)
+		if err != nil {
+			putFrameBuf(fb)
+			return 0, err
+		}
+		totalLen := len(hdr) + len(p)
+		if totalLen > cap(fb.b) {
+			// 罕见超大载荷：直接分配新缓冲并归还小缓冲
+			buf := make([]byte, totalLen)
+			copy(buf, hdr)
+			copy(buf[len(hdr):], p)
+			putFrameBuf(fb)
+			fb = nil
+			wrapped = buf
+		} else {
+			wrapped = append(hdr, p...)
+		}
+	} else {
+		totalLen := len(c.udpHeader) + len(p)
+		fb = getFrameBuf(totalLen)
+		wrapped = fb.b[:totalLen]
+		copy(wrapped, c.udpHeader)
+		copy(wrapped[len(c.udpHeader):], p)
+	}
+
 	var timeout time.Duration
 	if !deadline.IsZero() {
 		timeout = time.Until(deadline)
@@ -314,7 +347,14 @@ func (c *packetConnCF) Close() error {
 
 	c.tc.removeUDPSession(c.s.id, net.ErrClosed)
 	c.tc.closeRemote(c.s.gen, Frame{Type: TypeClose, ConnID: c.s.id, Nonce: c.s.outNonce.Add(1)}, c.tc.writeQ)
-	return nil
+	for {
+		select {
+		case pkt := <-c.s.readCh:
+			putFrameBuf(pkt.raw)
+		default:
+			return nil
+		}
+	}
 }
 
 func (c *packetConnCF) LocalAddr() net.Addr { return dummyAddr("cf-local") }

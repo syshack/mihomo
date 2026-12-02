@@ -170,3 +170,98 @@ func TestPoolReturnsBeforeSpareTunnelDials(t *testing.T) {
 		t.Fatal("关闭连接池后备用隧道未停止拨号")
 	}
 }
+
+func TestOpenPacketAnySingleSessionMultiDest(t *testing.T) {
+	tc := newFrameTestClient(t)
+
+	type openOut struct {
+		pc  net.PacketConn
+		err error
+	}
+	opened := make(chan openOut, 1)
+	go func() {
+		pc, err := tc.OpenPacketAny(context.Background())
+		opened <- openOut{pc: pc, err: err}
+	}()
+
+	openReq := nextTestFrame(t, tc.ctrlQ)
+	if openReq.f.Type != TypeUDPOpen || len(openReq.f.Payload) != 0 {
+		t.Fatalf("意外的打开帧: %+v", openReq.f)
+	}
+	openReq.res <- nil
+	if err := tc.dispatchFrame(1, Frame{Type: TypeOpenOK, ConnID: openReq.f.ConnID}); err != nil {
+		t.Fatal(err)
+	}
+
+	res := <-opened
+	if res.err != nil {
+		t.Fatalf("OpenPacketAny failed: %v", res.err)
+	}
+	defer res.pc.Close()
+
+	// nil 目标应直接返回错误。
+	if _, err := res.pc.WriteTo([]byte("x"), nil); err == nil {
+		t.Fatal("nil 目标地址应返回错误")
+	}
+
+	// 同一个 PacketConn 向两个不同目标发送数据包，复用同一条 ConnID。
+	dst1 := &net.UDPAddr{IP: net.IPv4(8, 8, 8, 8), Port: 53}
+	dst2 := &net.UDPAddr{IP: net.ParseIP("2001:4860:4860::8888"), Port: 443}
+	for _, item := range []struct {
+		dst  *net.UDPAddr
+		body string
+	}{
+		{dst1, "q1"},
+		{dst2, "q2"},
+	} {
+		errCh := make(chan error, 1)
+		go func(d *net.UDPAddr, b string) {
+			_, err := res.pc.WriteTo([]byte(b), d)
+			errCh <- err
+		}(item.dst, item.body)
+		wr := nextTestFrame(t, tc.writeQ)
+		if wr.f.Type != TypeUDPData || wr.f.ConnID != openReq.f.ConnID {
+			t.Fatalf("应复用单条 UDP 会话: got type=%d conn=%d want conn=%d", wr.f.Type, wr.f.ConnID, openReq.f.ConnID)
+		}
+		gotAddr, gotBody, err := parseUDPDatagramAddr(wr.f.Payload)
+		wr.f.release()
+		wr.res <- nil
+		if err != nil {
+			t.Fatalf("parse outgoing udp: %v", err)
+		}
+		if gotAddr.String() != item.dst.String() || string(gotBody) != item.body {
+			t.Fatalf("got (%s, %q), want (%s, %q)", gotAddr, gotBody, item.dst, item.body)
+		}
+		if err := <-errCh; err != nil {
+			t.Fatalf("WriteTo failed: %v", err)
+		}
+	}
+
+	// 回包来自两个不同源地址，ReadFrom 应返回各自真实源地址。
+	src1 := &net.UDPAddr{IP: net.IPv4(1, 1, 1, 1), Port: 53}
+	src2 := &net.UDPAddr{IP: net.ParseIP("2606:4700:4700::1111"), Port: 443}
+	for _, item := range []struct {
+		src  *net.UDPAddr
+		body string
+	}{
+		{src1, "r1"},
+		{src2, "r2"},
+	} {
+		pkt, err := appendUDPHeaderAddr(nil, item.src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pkt = append(pkt, []byte(item.body)...)
+		if err := tc.dispatchFrame(1, Frame{Type: TypeUDPData, ConnID: openReq.f.ConnID, Payload: pkt}); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 64)
+		n, gotSrc, err := res.pc.ReadFrom(buf)
+		if err != nil {
+			t.Fatalf("ReadFrom failed: %v", err)
+		}
+		if gotSrc.String() != item.src.String() || string(buf[:n]) != item.body {
+			t.Fatalf("got (%s, %q), want (%s, %q)", gotSrc, buf[:n], item.src, item.body)
+		}
+	}
+}

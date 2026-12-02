@@ -135,7 +135,10 @@ func (c *CF) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.P
 		return nil, err
 	}
 
-	pc := newCFMuxPacketConn(client)
+	pc, err := client.OpenPacketAny(ctx)
+	if err != nil {
+		return nil, err
+	}
 
 	return NewPacketConn(N.NewThreadSafePacketConn(pc), c), nil
 }
